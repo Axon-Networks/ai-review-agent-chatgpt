@@ -19,6 +19,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
@@ -51,12 +52,7 @@ class ReviewAssistantServiceTest {
     limiter =
         Mockito.spy(
             new OpenAiCallLimiter(
-                2,
-                clock,
-                SHORT_COOLDOWN,
-                SHORT_COOLDOWN,
-                Duration.ofMinutes(1),
-                100));
+                2, clock, SHORT_COOLDOWN, SHORT_COOLDOWN, Duration.ofMinutes(1), 100));
     service = newService(modelPolicy, limiter, 100);
   }
 
@@ -76,16 +72,8 @@ class ReviewAssistantServiceTest {
   void returnsOnlyDistinctSortedModelsAllowedByPolicy() throws Exception {
     when(keyStore.get(ACCOUNT_ID)).thenReturn(Optional.of("sk-secret"));
     when(openAi.listModels(eq("sk-secret"), any()))
-        .thenReturn(
-            List.of(
-                "gpt-5.6-terra",
-                "gpt-5.6",
-                "gpt-5.6",
-                "gpt-image-1",
-                "o3"));
-    service =
-        newService(
-            new ModelPolicy(Set.of("gpt-5.6", "gpt-5.6-terra")), limiter, 100);
+        .thenReturn(List.of("gpt-5.6-terra", "gpt-5.6", "gpt-5.6", "gpt-image-1", "o3"));
+    service = newService(new ModelPolicy(Set.of("gpt-5.6", "gpt-5.6-terra")), limiter, 100);
 
     ReviewAssistantService.Models models = service.models(ACCOUNT_ID);
 
@@ -235,11 +223,7 @@ class ReviewAssistantServiceTest {
 
     assertEquals(
         "Looks good",
-        service.review(
-            ACCOUNT_ID,
-            "gpt-5.6",
-            deadline(),
-            ignored -> "Review\nthis patch"));
+        service.review(ACCOUNT_ID, "gpt-5.6", deadline(), ignored -> "Review\nthis patch"));
 
     verify(openAi).review(eq("sk-secret"), eq("gpt-5.6"), eq("Review\nthis patch"), any());
     verify(limiter, times(1)).execute(eq(ACCOUNT_ID), any());
@@ -249,8 +233,7 @@ class ReviewAssistantServiceTest {
   void busyCapacityRejectsBeforeModelDiscoveryOrContextConstruction() throws Exception {
     when(keyStore.get(ACCOUNT_ID)).thenReturn(Optional.of("sk-secret"));
     OpenAiCallLimiter rejectingLimiter = Mockito.mock(OpenAiCallLimiter.class);
-    when(rejectingLimiter.execute(eq(ACCOUNT_ID), any()))
-        .thenThrow(new OpenAiBusyException());
+    when(rejectingLimiter.execute(eq(ACCOUNT_ID), any())).thenThrow(new OpenAiBusyException());
     service = newService(modelPolicy, rejectingLimiter, 100);
     AtomicBoolean promptBuilt = new AtomicBoolean();
 
@@ -356,17 +339,105 @@ class ReviewAssistantServiceTest {
     assertEquals(1, service.cachedModelAccountCount());
   }
 
+  @Test
+  void siteModeSharesDiscoveryAndSendsKeyedAttributionWithUsage() throws Exception {
+    byte[] safetyKey = new byte[32];
+    Arrays.fill(safetyKey, (byte) 9);
+    when(keyStore.getSite()).thenReturn(Optional.of("sk-site"));
+    when(keyStore.getSafetyIdentifierKey()).thenReturn(Optional.of(safetyKey));
+    when(openAi.listModelsSingleAttempt(eq("sk-site"), any())).thenReturn(List.of("gpt-5.6"));
+    when(openAi.reviewWithUsageSingleAttempt(
+            eq("sk-site"), eq("gpt-5.6"), eq("prompt"), any(), any()))
+        .thenReturn(
+            new OpenAiGateway.ReviewResponse(
+                "site review", OpenAiGateway.Usage.known(100, 10, 20, 5, 120)));
+    PluginSettings settings =
+        new PluginSettings(
+            PluginSettings.CredentialMode.SITE,
+            100,
+            10,
+            SiteOpenAiGovernor.REVIEW_TOKEN_RESERVATION * 100,
+            SiteOpenAiGovernor.REVIEW_TOKEN_RESERVATION * 10);
+    OpenAiCredentialProvider credentials = new OpenAiCredentialProvider(keyStore, settings);
+    SafetyIdentifier identifiers = new SafetyIdentifier(keyStore, settings);
+    SiteOpenAiGovernor governor =
+        new SiteOpenAiGovernor(settings, clock, 4, Duration.ofSeconds(5), Duration.ofMinutes(5));
+    service =
+        new ReviewAssistantService(
+            credentials,
+            openAi,
+            modelPolicy,
+            limiter,
+            identifiers,
+            governor,
+            clock,
+            MODEL_CACHE_TTL,
+            100,
+            100);
+
+    assertEquals(List.of("gpt-5.6"), service.models(ACCOUNT_ID).models());
+    assertEquals(List.of("gpt-5.6"), service.models(OTHER_ACCOUNT_ID).models());
+    assertEquals(
+        "site review",
+        service.review(OTHER_ACCOUNT_ID, "gpt-5.6", deadline(), ignored -> "prompt"));
+
+    verify(openAi, times(1)).listModelsSingleAttempt(eq("sk-site"), any());
+    org.mockito.ArgumentCaptor<String> identifier =
+        org.mockito.ArgumentCaptor.forClass(String.class);
+    verify(openAi)
+        .reviewWithUsageSingleAttempt(
+            eq("sk-site"), eq("gpt-5.6"), eq("prompt"), identifier.capture(), any());
+    assertTrue(identifier.getValue().matches("[A-Za-z0-9_-]{43}"));
+  }
+
+  @Test
+  void siteQuotaStopsASecondReviewBeforeThePaidGatewayCall() throws Exception {
+    byte[] safetyKey = new byte[32];
+    Arrays.fill(safetyKey, (byte) 7);
+    when(keyStore.getSite()).thenReturn(Optional.of("sk-site"));
+    when(keyStore.getSafetyIdentifierKey()).thenReturn(Optional.of(safetyKey));
+    when(openAi.listModelsSingleAttempt(eq("sk-site"), any())).thenReturn(List.of("gpt-5.6"));
+    when(openAi.reviewWithUsageSingleAttempt(
+            eq("sk-site"), eq("gpt-5.6"), eq("prompt"), any(), any()))
+        .thenReturn(
+            new OpenAiGateway.ReviewResponse(
+                "site review", OpenAiGateway.Usage.known(100, 0, 20, 0, 120)));
+    PluginSettings settings =
+        new PluginSettings(
+            PluginSettings.CredentialMode.SITE,
+            1,
+            1,
+            SiteOpenAiGovernor.REVIEW_TOKEN_RESERVATION,
+            SiteOpenAiGovernor.REVIEW_TOKEN_RESERVATION);
+    OpenAiCredentialProvider credentials = new OpenAiCredentialProvider(keyStore, settings);
+    service =
+        new ReviewAssistantService(
+            credentials,
+            openAi,
+            modelPolicy,
+            limiter,
+            new SafetyIdentifier(keyStore, settings),
+            new SiteOpenAiGovernor(
+                settings, clock, 4, Duration.ofSeconds(5), Duration.ofMinutes(5)),
+            clock,
+            MODEL_CACHE_TTL,
+            100,
+            100);
+
+    assertEquals(
+        "site review", service.review(ACCOUNT_ID, "gpt-5.6", deadline(), ignored -> "prompt"));
+    assertThrows(
+        OpenAiBusyException.class,
+        () -> service.review(ACCOUNT_ID, "gpt-5.6", deadline(), ignored -> "prompt"));
+
+    verify(openAi, times(1))
+        .reviewWithUsageSingleAttempt(eq("sk-site"), eq("gpt-5.6"), eq("prompt"), any(), any());
+  }
+
   private ReviewAssistantService newService(
       ModelPolicy policy, OpenAiCallLimiter callLimiter, int maxCacheEntries) {
     return new ReviewAssistantService(
-        keyStore,
-        openAi,
-        policy,
-        callLimiter,
-        clock,
-        MODEL_CACHE_TTL,
-        100,
-        maxCacheEntries);
+        keyStore, openAi, policy, callLimiter, clock, MODEL_CACHE_TTL, 100, maxCacheEntries);
   }
 
   private static ReviewDeadline deadline() {

@@ -9,10 +9,12 @@ const PROFILE_ELEMENT = 'gr-ai-review-agent-chatgpt-profile';
 const PLUGIN_NAME = 'ai-review-agent-chatgpt';
 const credentialsEndpoint = `/accounts/self/${PLUGIN_NAME}~credentials`;
 const modelsEndpoint = `/accounts/self/${PLUGIN_NAME}~models`;
+const changeModelsEndpoint = `/changes/7/${PLUGIN_NAME}~models`;
 
 class FakeElement {
   constructor() {
     this.disabled = false;
+    this.hidden = false;
     this.textContent = '';
     this.value = '';
     this.listeners = new Map();
@@ -77,6 +79,7 @@ let provider;
 let registeredProfile;
 let modelsMode = 'success';
 let credentialsConfigured = true;
+let credentialStatusOverride;
 let modelsDeferred;
 let reviewResult = {text: 'Review result'};
 let putFailure = false;
@@ -94,7 +97,7 @@ function successfulModels() {
 const rest = {
   async get(url) {
     requests.get.push(url);
-    if (url === modelsEndpoint) {
+    if (url === modelsEndpoint || url === changeModelsEndpoint) {
       if (modelsMode === 'deferred') return modelsDeferred.promise;
       if (modelsMode === 'error') {
         return {error: {status_code: 429, message: 'Model lookup throttled'}};
@@ -102,7 +105,7 @@ const rest = {
       return successfulModels();
     }
     if (url === credentialsEndpoint) {
-      return {configured: credentialsConfigured};
+      return credentialStatusOverride ?? {configured: credentialsConfigured};
     }
     throw new Error(`Unexpected GET ${url}`);
   },
@@ -259,6 +262,7 @@ async function testModels() {
 
   modelsMode = 'success';
   const modelInfo = await provider.getModels(request.change);
+  assert.equal(requests.get.at(-1), changeModelsEndpoint);
   assert.equal(modelInfo.default_model_id, 'gpt-5.6');
   assert.deepEqual(
     modelInfo.models.map(model => model.model_id),
@@ -269,7 +273,10 @@ async function testModels() {
     undefined,
     'actions must be returned only by getActions to avoid duplicate splash cards'
   );
+  const getsBeforeActions = requests.get.length;
   const actionInfo = await provider.getActions(request.change);
+  assert.equal(requests.get.length, getsBeforeActions + 1);
+  assert.equal(requests.get.at(-1), changeModelsEndpoint);
   assert.deepEqual(
     actionInfo.actions.map(action => action.id),
     ['free-chat', 'summarize', 'help-review']
@@ -344,13 +351,60 @@ async function testProfile() {
   deleteFailure = false;
 }
 
+async function testSiteManagedProfile() {
+  const Profile = customElements.get(PROFILE_ELEMENT);
+  const profile = new Profile();
+  credentialStatusOverride = {
+    configured: true,
+    credential_mode: 'site',
+    credential_source: 'site',
+    user_credentials_allowed: false,
+    authorized: true,
+  };
+
+  profile.connectedCallback();
+  await flush();
+
+  assert.equal(profile.shadowRoot.querySelector('#key-form').hidden, true);
+  assert.equal(profile.shadowRoot.querySelector('#api-key').disabled, true);
+  assert.equal(
+    profile.shadowRoot.querySelector('#status').textContent,
+    'A site-managed OpenAI credential is available.'
+  );
+
+  const putsBefore = requests.put.length;
+  const deletesBefore = requests.delete.length;
+  profile.shadowRoot.querySelector('#api-key').value = 'sk-must-not-be-sent';
+  await profile.setKey({preventDefault() {}});
+  await profile.deleteKey();
+  assert.equal(requests.put.length, putsBefore);
+  assert.equal(requests.delete.length, deletesBefore);
+
+  credentialStatusOverride = {
+    configured: false,
+    credential_mode: 'site',
+    credential_source: 'none',
+    user_credentials_allowed: false,
+    authorized: false,
+  };
+  await profile.refreshStatus();
+  assert.equal(
+    profile.shadowRoot.querySelector('#status').textContent,
+    'Site-managed OpenAI access is not granted to your account.'
+  );
+  credentialStatusOverride = undefined;
+}
+
 async function testReviewPayload() {
   const oversizedQuestion = 'Q'.repeat(20_000);
+  const getsBefore = requests.get.length;
   const success = await invokeChat({prompt: oversizedQuestion});
   assert.equal(success.response, 1);
   assert.equal(success.error, 0);
   assert.equal(success.done, 1);
   assert.equal(success.value.response_parts[0].text, 'Review result');
+  assert.equal(requests.get.length, getsBefore + 1);
+  assert.equal(requests.get.at(-1), changeModelsEndpoint);
 
   const posted = requests.post.at(-1);
   assert.match(posted.url, /\/changes\/7\/ai-review-agent-chatgpt~review$/);
@@ -394,6 +448,7 @@ async function testReviewErrorsAndCompletion() {
   await testDeadlineCoversModelLoading();
   await testModels();
   await testProfile();
+  await testSiteManagedProfile();
   await testReviewPayload();
   await testReviewErrorsAndCompletion();
 

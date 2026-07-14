@@ -9,6 +9,7 @@ import static org.mockito.Mockito.when;
 
 import com.google.gerrit.entities.Account;
 import com.google.gerrit.extensions.restapi.BadRequestException;
+import com.google.gerrit.extensions.restapi.ResourceConflictException;
 import com.google.gerrit.extensions.restapi.Response;
 import com.google.gerrit.server.account.AccountResource;
 import org.junit.jupiter.api.BeforeEach;
@@ -21,14 +22,17 @@ class PutCredentialsTest {
   private SelfAccountAccess access;
   private ApiKeyStore keyStore;
   private AccountResource resource;
+  private OpenAiCredentialProvider credentials;
   private PutCredentials view;
 
   @BeforeEach
   void setUp() {
     access = Mockito.mock(SelfAccountAccess.class);
     keyStore = Mockito.mock(ApiKeyStore.class);
+    credentials = Mockito.mock(OpenAiCredentialProvider.class);
     resource = Mockito.mock(AccountResource.class);
-    view = new PutCredentials(access, keyStore);
+    when(credentials.userCredentialsAllowed()).thenReturn(true);
+    view = new PutCredentials(access, keyStore, credentials);
   }
 
   @Test
@@ -57,5 +61,17 @@ class PutCredentialsTest {
     assertEquals(200, response.statusCode());
     assertEquals(true, response.value().configured);
     verify(keyStore).put(ACCOUNT_ID, "sk-valid-value");
+  }
+
+  @Test
+  void siteModeRejectsPersonalCredentialMutationBeforeWritingSecureStore() throws Exception {
+    when(access.check(resource)).thenReturn(ACCOUNT_ID);
+    when(credentials.userCredentialsAllowed()).thenReturn(false);
+    PutCredentials.Input input = new PutCredentials.Input();
+    input.apiKey = "sk-user-must-not-be-stored";
+
+    assertThrows(ResourceConflictException.class, () -> view.apply(resource, input));
+
+    Mockito.verifyNoInteractions(keyStore);
   }
 }

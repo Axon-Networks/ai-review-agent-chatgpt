@@ -8,6 +8,7 @@ import com.google.gerrit.extensions.restapi.AuthException;
 import com.google.gerrit.extensions.restapi.Response;
 import com.google.gerrit.extensions.restapi.RestReadView;
 import com.google.gerrit.server.account.AccountResource;
+import com.google.gerrit.server.permissions.PermissionBackendException;
 import com.google.inject.Inject;
 import com.google.inject.Singleton;
 import java.util.List;
@@ -51,16 +52,25 @@ public class GetModels implements RestReadView<AccountResource> {
 
   private final SelfAccountAccess access;
   private final ReviewAssistantService service;
+  private final SiteCredentialAccess siteAccess;
 
   @Inject
-  public GetModels(SelfAccountAccess access, ReviewAssistantService service) {
+  public GetModels(
+      SelfAccountAccess access, ReviewAssistantService service, SiteCredentialAccess siteAccess) {
     this.access = access;
     this.service = service;
+    this.siteAccess = siteAccess;
   }
 
   @Override
-  public Response<Output> apply(AccountResource resource) throws AuthException {
+  public Response<Output> apply(AccountResource resource)
+      throws AuthException, PermissionBackendException {
     Account.Id accountId = access.check(resource);
+    siteAccess.check(resource.getUser());
+    return forAccount(accountId);
+  }
+
+  Response<Output> forAccount(Account.Id accountId) {
     try {
       ReviewAssistantService.Models result = service.models(accountId);
       String defaultModel = chooseDefaultModel(result.models());
@@ -79,7 +89,7 @@ public class GetModels implements RestReadView<AccountResource> {
               List.of(),
               "",
               service.maxPromptCharacters(),
-              new ErrorInfo(429, BUSY_MESSAGE)));
+              new ErrorInfo(429, e.getMessage())));
     } catch (OpenAiException e) {
       logger.atWarning().atMostEvery(1, TimeUnit.MINUTES).log(
           "OpenAI model discovery failed with status %d", e.statusCode());

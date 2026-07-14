@@ -9,4 +9,8 @@ class OpenAiBusyException extends Exception {
   OpenAiBusyException() {
     super("AI review capacity is busy; try again shortly");
   }
+
+  OpenAiBusyException(String message) {
+    super(message);
+  }
 }

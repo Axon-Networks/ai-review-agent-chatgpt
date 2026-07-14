@@ -9,7 +9,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doNothing;
-import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -21,11 +20,11 @@ import com.google.gerrit.entities.PatchSet;
 import com.google.gerrit.entities.Project;
 import com.google.gerrit.extensions.restapi.AuthException;
 import com.google.gerrit.extensions.restapi.BadRequestException;
-import com.google.gerrit.extensions.restapi.Response;
 import com.google.gerrit.extensions.restapi.ResourceConflictException;
+import com.google.gerrit.extensions.restapi.Response;
+import com.google.gerrit.server.CurrentUser;
 import com.google.gerrit.server.change.ChangeResource;
 import com.google.gerrit.server.notedb.ChangeNotes;
-import com.google.gerrit.server.CurrentUser;
 import com.google.gerrit.server.permissions.ChangePermission;
 import com.google.gerrit.server.permissions.PermissionBackend;
 import org.eclipse.jgit.lib.ObjectId;
@@ -62,9 +61,7 @@ class ReviewChangeTest {
     freshPermissions = Mockito.mock(PermissionBackend.ForChange.class);
     currentUser = Mockito.mock(CurrentUser.class);
     resource = Mockito.mock(ChangeResource.class);
-    view =
-        new ReviewChange(
-            access, service, promptBuilder, notesFactory, permissionBackend);
+    view = new ReviewChange(access, service, promptBuilder, notesFactory, permissionBackend);
   }
 
   @Test
@@ -197,6 +194,25 @@ class ReviewChangeTest {
   }
 
   @Test
+  void rechecksSiteCredentialEntitlementBeforeTheOutboundCall() throws Exception {
+    when(access.check(resource)).thenReturn(ACCOUNT_ID);
+    stubCurrentPatchSet(7, REVISION);
+    when(promptBuilder.build(eq(resource), eq(7), eq(REVISION), eq("question"), any()))
+        .thenReturn("server-built prompt");
+    invokePromptSupplierThenReturn("must not be returned");
+    doNothing()
+        .doThrow(new AuthException("site entitlement revoked"))
+        .when(access)
+        .checkSiteCredential(currentUser, PROJECT);
+
+    ResourceConflictException error =
+        assertThrows(ResourceConflictException.class, () -> view.apply(resource, validInput()));
+
+    assertEquals("AI review authorization changed", error.getMessage());
+    verify(access, times(2)).checkSiteCredential(currentUser, PROJECT);
+  }
+
+  @Test
   void discardsAReviewWhenThePatchSetChangesDuringTheOpenAiCall() throws Exception {
     when(access.check(resource)).thenReturn(ACCOUNT_ID);
     stubThreePatchSetStates(7, REVISION, 7, REVISION, 8, NEW_REVISION);
@@ -225,6 +241,21 @@ class ReviewChangeTest {
     assertEquals(429, response.value().error.statusCode);
     assertEquals("AI review capacity is busy; try again shortly", response.value().error.message);
     verifyNoInteractions(promptBuilder);
+  }
+
+  @Test
+  void returnsSpecificSafeQuotaMessage() throws Exception {
+    when(access.check(resource)).thenReturn(ACCOUNT_ID);
+    stubCurrentPatchSet(7, REVISION);
+    when(service.review(eq(ACCOUNT_ID), eq("gpt-5.6"), any(), any()))
+        .thenThrow(
+            new OpenAiBusyException("Site OpenAI review quota is exhausted; try again later"));
+
+    Response<ReviewChange.Output> response = view.apply(resource, validInput());
+
+    assertEquals(429, response.statusCode());
+    assertEquals(
+        "Site OpenAI review quota is exhausted; try again later", response.value().error.message);
   }
 
   @Test

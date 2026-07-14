@@ -130,8 +130,13 @@
     const modelsEndpoint = `/accounts/self/${pluginName}~models`;
     let defaultModel = '';
 
-    async function loadModels() {
-      const result = await rest.get(modelsEndpoint);
+    async function loadModels(change) {
+      const changeNumber = change?._number;
+      const endpoint =
+        Number.isSafeInteger(changeNumber) && changeNumber > 0
+          ? `/changes/${encodeURIComponent(String(changeNumber))}/${pluginName}~models`
+          : modelsEndpoint;
+      const result = await rest.get(endpoint);
       if (result?.error) throw upstreamError(result.error);
       const modelIds = Array.isArray(result?.models)
         ? result.models.filter(model => typeof model === 'string')
@@ -156,6 +161,8 @@
         super();
         this.busy = false;
         this.configured = undefined;
+        this.credentialMode = 'per_user';
+        this.userCredentialsAllowed = true;
         this.refreshing = undefined;
         this.attachShadow({mode: 'open'});
       }
@@ -205,10 +212,12 @@
 
       setBusy(busy) {
         this.busy = busy;
-        this.shadowRoot.querySelector('#api-key').disabled = busy;
-        this.shadowRoot.querySelector('button[type="submit"]').disabled = busy;
+        const controlsDisabled = busy || !this.userCredentialsAllowed;
+        this.shadowRoot.querySelector('#api-key').disabled = controlsDisabled;
+        this.shadowRoot.querySelector('button[type="submit"]').disabled =
+          controlsDisabled;
         this.shadowRoot.querySelector('#delete-key').disabled =
-          busy || this.configured === false;
+          controlsDisabled || this.configured === false;
       }
 
       setStatus(message) {
@@ -219,11 +228,32 @@
         try {
           const status = await rest.get(credentialsEndpoint);
           this.configured = status?.configured === true;
-          this.setStatus(
-            this.configured
-              ? 'An API key is configured.'
-              : 'No API key is configured.'
-          );
+          this.credentialMode =
+            status?.credential_mode === 'site' ? 'site' : 'per_user';
+          this.userCredentialsAllowed =
+            this.credentialMode !== 'site' &&
+            status?.user_credentials_allowed !== false;
+          this.shadowRoot.querySelector('#key-form').hidden =
+            !this.userCredentialsAllowed;
+          if (this.credentialMode === 'site') {
+            if (status?.authorized === false) {
+              this.setStatus(
+                'Site-managed OpenAI access is not granted to your account.'
+              );
+            } else if (this.configured) {
+              this.setStatus('A site-managed OpenAI credential is available.');
+            } else {
+              this.setStatus(
+                'The site-managed OpenAI credential is not configured; contact an administrator.'
+              );
+            }
+          } else {
+            this.setStatus(
+              this.configured
+                ? 'An API key is configured.'
+                : 'No API key is configured.'
+            );
+          }
         } catch (_) {
           this.configured = undefined;
           this.setStatus('API key status is unavailable.');
@@ -234,7 +264,7 @@
 
       async setKey(event) {
         event.preventDefault();
-        if (this.busy) return;
+        if (this.busy || !this.userCredentialsAllowed) return;
         const input = this.shadowRoot.querySelector('#api-key');
         let apiKey = input.value;
         input.value = '';
@@ -257,7 +287,12 @@
       }
 
       async deleteKey() {
-        if (this.busy || !window.confirm('Delete your ChatGPT API key?')) return;
+        if (
+          this.busy ||
+          !this.userCredentialsAllowed ||
+          !window.confirm('Delete your ChatGPT API key?')
+        )
+          return;
         this.setBusy(true);
         this.setStatus('Deleting API key…');
         try {
@@ -284,7 +319,12 @@
       supports_this_change: true,
 
       getModels: loadModels,
-      getActions: async () => ACTIONS,
+      getActions: async change => {
+        const available = await loadModels(change);
+        return available.models.length
+          ? ACTIONS
+          : {actions: [], default_action_id: ''};
+      },
 
       chat(request, listener) {
         const done = once(() => listener.done());
@@ -292,24 +332,22 @@
         void (async () => {
           try {
             const raw = await withDeadline(async deadline => {
-              if (!defaultModel) {
-                await loadModels();
-                deadline.assertActive();
+              const changeNumber = request?.change?._number;
+              if (!Number.isSafeInteger(changeNumber) || changeNumber <= 0) {
+                throw new Error('The change number is unavailable.');
               }
+              const revision = request?.change?.current_revision;
+              if (typeof revision !== 'string' || !revision) {
+                throw new Error('The current revision is unavailable.');
+              }
+              await loadModels(request?.change);
+              deadline.assertActive();
 
               const model = request?.model_name || defaultModel;
               if (!model) {
                 throw new Error(
                   'Configure an OpenAI API key and select a model first.'
                 );
-              }
-              const changeNumber = request?.change?._number;
-              if (!Number.isSafeInteger(changeNumber)) {
-                throw new Error('The change number is unavailable.');
-              }
-              const revision = request?.change?.current_revision;
-              if (typeof revision !== 'string' || !revision) {
-                throw new Error('The current revision is unavailable.');
               }
               const question = clip(request?.prompt, LIMITS.maxUserPromptChars);
               const endpoint =

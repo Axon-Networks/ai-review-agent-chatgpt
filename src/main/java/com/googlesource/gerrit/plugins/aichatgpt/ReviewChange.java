@@ -61,10 +61,8 @@ public class ReviewChange implements RestModifyView<ChangeResource, ReviewChange
       return new Output(null, new ErrorInfo(error.statusCode(), error.getMessage()));
     }
 
-    static Output busy() {
-      return new Output(
-          null,
-          new ErrorInfo(429, "AI review capacity is busy; try again shortly"));
+    static Output busy(String message) {
+      return new Output(null, new ErrorInfo(429, message));
     }
   }
 
@@ -109,38 +107,36 @@ public class ReviewChange implements RestModifyView<ChangeResource, ReviewChange
               input.model,
               deadline,
               operationDeadline -> {
-                    String prompt;
-                    try {
-                      prompt =
-                          promptBuilder.build(
-                              resource,
-                              current.number(),
-                              current.revision(),
-                              input.question,
-                              operationDeadline);
-                    } catch (ChangePromptBuildException e) {
-                      logger.atWarning().atMostEvery(1, TimeUnit.MINUTES).log(
-                          "AI review context construction failed");
-                      throw new ReviewContextException(
-                          "Review context is temporarily unavailable", e);
-                    }
+                String prompt;
+                try {
+                  prompt =
+                      promptBuilder.build(
+                          resource,
+                          current.number(),
+                          current.revision(),
+                          input.question,
+                          operationDeadline);
+                } catch (ChangePromptBuildException e) {
+                  logger.atWarning().atMostEvery(1, TimeUnit.MINUTES).log(
+                      "AI review context construction failed");
+                  throw new ReviewContextException("Review context is temporarily unavailable", e);
+                }
 
-                    CurrentPatchSet latest;
-                    try {
-                      latest = currentPatchSet(resource);
-                    } catch (ResourceConflictException e) {
-                      throw new ReviewContextException(e.getMessage(), e);
-                    } catch (AuthException | PermissionBackendException e) {
-                      throw new ReviewContextException(
-                          "AI review authorization changed", e);
-                    }
-                    if (latest.number() != current.number()
-                        || !current.revision().equals(latest.revision())) {
-                      throw new ReviewContextException("Revision is no longer current");
-                    }
-                    operationDeadline.remainingOrThrow();
-                    return prompt;
-                  });
+                CurrentPatchSet latest;
+                try {
+                  latest = currentPatchSet(resource);
+                } catch (ResourceConflictException e) {
+                  throw new ReviewContextException(e.getMessage(), e);
+                } catch (AuthException | PermissionBackendException e) {
+                  throw new ReviewContextException("AI review authorization changed", e);
+                }
+                if (latest.number() != current.number()
+                    || !current.revision().equals(latest.revision())) {
+                  throw new ReviewContextException("Revision is no longer current");
+                }
+                operationDeadline.remainingOrThrow();
+                return prompt;
+              });
 
       deadline.remainingOrThrow();
       CurrentPatchSet afterReview = currentPatchSet(resource);
@@ -157,7 +153,7 @@ public class ReviewChange implements RestModifyView<ChangeResource, ReviewChange
     } catch (ReviewContextException e) {
       throw new ResourceConflictException(e.getMessage());
     } catch (OpenAiBusyException e) {
-      return Response.withStatusCode(429, Output.busy());
+      return Response.withStatusCode(429, Output.busy(e.getMessage()));
     } catch (OpenAiException e) {
       logger.atWarning().atMostEvery(1, TimeUnit.MINUTES).log(
           "OpenAI review failed with status %d", e.statusCode());
@@ -171,6 +167,7 @@ public class ReviewChange implements RestModifyView<ChangeResource, ReviewChange
       // Create fresh notes on every check so a patch set uploaded while context
       // is being built cannot be hidden by ChangeResource's request snapshot.
       ChangeNotes notes = notesFactory.createChecked(resource.getProject(), resource.getId());
+      access.checkSiteCredential(resource.getUser(), resource.getProject());
       PermissionBackend.ForChange permissions =
           permissionBackend.user(resource.getUser()).change(notes);
       permissions.check(ChangePermission.READ);

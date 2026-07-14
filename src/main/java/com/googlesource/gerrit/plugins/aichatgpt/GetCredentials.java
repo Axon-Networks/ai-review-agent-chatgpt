@@ -13,17 +13,32 @@ import com.google.inject.Singleton;
 @Singleton
 public class GetCredentials implements RestReadView<AccountResource> {
   private final SelfAccountAccess access;
-  private final ApiKeyStore keyStore;
+  private final OpenAiCredentialProvider credentials;
+  private final SiteCredentialAccess siteAccess;
 
   @Inject
-  public GetCredentials(SelfAccountAccess access, ApiKeyStore keyStore) {
+  public GetCredentials(
+      SelfAccountAccess access,
+      OpenAiCredentialProvider credentials,
+      SiteCredentialAccess siteAccess) {
     this.access = access;
-    this.keyStore = keyStore;
+    this.credentials = credentials;
+    this.siteAccess = siteAccess;
   }
 
   @Override
   public Response<CredentialInfo> apply(AccountResource resource) throws AuthException {
     Account.Id accountId = access.check(resource);
-    return Response.withMustRevalidate(new CredentialInfo(keyStore.get(accountId).isPresent()));
+    boolean authorized = siteAccess.isAllowed(resource.getUser());
+    java.util.Optional<OpenAiCredentialProvider.Credential> credential =
+        authorized ? credentials.get(accountId) : java.util.Optional.empty();
+    String source = credential.map(value -> value.source().wireName()).orElse("none");
+    return Response.withMustRevalidate(
+        new CredentialInfo(
+            credential.isPresent(),
+            credentials.mode().wireName(),
+            source,
+            credentials.userCredentialsAllowed(),
+            authorized));
   }
 }

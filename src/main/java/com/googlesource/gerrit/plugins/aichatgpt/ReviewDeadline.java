@@ -45,7 +45,7 @@ final class ReviewDeadline {
     }
     long budgetNanos = budget.toNanos();
     if (elapsed >= budgetNanos) {
-      throw new OpenAiException(504, TIMEOUT_MESSAGE);
+      throw new OpenAiException(504, TIMEOUT_MESSAGE, OpenAiException.FailureKind.LOCAL, null);
     }
     return Duration.ofNanos(budgetNanos - elapsed);
   }

@@ -28,6 +28,7 @@ class AiAccessTest {
   private PermissionBackend.ForChange permissions;
   private ChangeResource resource;
   private AiAccess access;
+  private SiteCredentialAccess siteCredentialAccess;
 
   @BeforeEach
   void setUp() {
@@ -35,7 +36,8 @@ class AiAccessTest {
     change = Mockito.mock(Change.class);
     permissions = Mockito.mock(PermissionBackend.ForChange.class);
     resource = Mockito.mock(ChangeResource.class);
-    access = new AiAccess();
+    siteCredentialAccess = Mockito.mock(SiteCredentialAccess.class);
+    access = new AiAccess(siteCredentialAccess);
 
     when(resource.getUser()).thenReturn(user);
     when(resource.getChange()).thenReturn(change);
@@ -76,5 +78,7 @@ class AiAccessTest {
 
     assertEquals(ACCOUNT_ID, access.check(resource));
     verify(permissions).check(ChangePermission.AI_REVIEW);
+    verify(siteCredentialAccess).check(user);
+    verify(siteCredentialAccess).checkProject(resource.getProject());
   }
 }

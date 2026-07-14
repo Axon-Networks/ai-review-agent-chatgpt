@@ -16,8 +16,8 @@ API.
 - Discovers the current user's OpenAI models and exposes only a built-in exact
   allow-list of Responses-compatible text models; administrators can narrow it
   further.
-- Stores a separate write-only OpenAI API key for each Gerrit account through
-  Gerrit's `SecureStore` abstraction.
+- Supports backward-compatible per-user keys or an opt-in, administrator-funded
+  site credential through Gerrit's `SecureStore` abstraction.
 - Uses OpenAI's Responses API with `store: false`.
 - Enforces Gerrit's `aiReview` permission again on the server.
 - Rejects review requests whose Gerrit change is private.
@@ -35,7 +35,8 @@ API.
 - JDK 21 or newer for compilation; bytecode is emitted for Java 21
 - Maven 3.9.x
 - Node.js 18 or newer (the dependency-free frontend test runs from Maven)
-- An OpenAI API key for each user who enables the assistant
+- An OpenAI API key for each enabled user, or a dedicated OpenAI Project
+  service-account key when site mode is enabled
 
 ## Build
 
@@ -69,6 +70,21 @@ ssh -p 29418 admin@your-gerrit-host \
 The JAR manifest pins `Gerrit-ApiVersion: 3.14.1`; rebuild and retest it before
 deploying to a different Gerrit major/minor release.
 
+## Apply configuration changes
+
+After editing this plugin's values in `gerrit.config`, first refresh Gerrit's
+server-configuration snapshot and then reload the plugin:
+
+```bash
+ssh -p 29418 admin@your-gerrit-host gerrit reload-config
+ssh -p 29418 admin@your-gerrit-host \
+  gerrit plugin reload ai-review-agent-chatgpt
+```
+
+On Gerrit 3.14.1, plugin reload alone does not reread `gerrit.config`. The first
+command updates Gerrit's cached snapshot; the second recreates this plugin's
+immutable settings from it.
+
 ## Configure access
 
 Gerrit 3.14.1 temporarily treats `aiReview` as default-allow when no rule is
@@ -81,6 +97,17 @@ configured. For an explicit allow-list, add a rule such as this to
 ```
 
 Gerrit administrators do not bypass this permission.
+
+Site-funded mode adds a separate global capability with administrator fallback
+disabled. Grant it explicitly in the `All-Projects` project configuration:
+
+```ini
+[capability]
+  ai-review-agent-chatgpt-useSiteOpenAiCredential = group AI Reviewers
+```
+
+The capability controls who may spend the shared credential. Site mode also
+requires an exact project allow-list, described below.
 
 ## Configure allowed models
 
@@ -99,7 +126,8 @@ The plugin's built-in exact allow-list is:
 
 This list deliberately contains exact Responses-compatible model IDs rather
 than accepting arbitrary `gpt-*` IDs. To restrict a site to a subset, repeat
-`allowedModel` in `gerrit.config` and reload the plugin:
+`allowedModel` in `gerrit.config`, then apply the two-command
+configuration-reload sequence above:
 
 ```ini
 [plugin "ai-review-agent-chatgpt"]
@@ -109,8 +137,8 @@ than accepting arbitrary `gpt-*` IDs. To restrict a site to a subset, repeat
 
 Every configured value must be in the built-in list; blank, misspelled, or
 unknown values cause plugin initialization to fail. Site configuration cannot
-expand the built-in list. The selected model must also be present in that
-account's OpenAI model list.
+expand the built-in list. The selected model must also be present in the
+effective credential's OpenAI model list.
 
 ## Configure a user API key
 
@@ -119,8 +147,9 @@ account's OpenAI model list.
 3. Paste an OpenAI API key and select **Set key**.
 4. Open a non-private change and start **Review Agent**.
 
-The profile endpoint exposes only `{configured: true|false}`. It never returns
-the key. Deleting the key removes the account-scoped entry.
+The profile endpoint exposes status, mode, source, manageability, and
+authorization booleans. It never returns the key. Deleting the key removes only
+the account-scoped entry.
 
 Serve the Gerrit UI over HTTPS so keys are protected between the user's browser
 and Gerrit. The plugin's outbound endpoint is fixed to OpenAI's HTTPS API and
@@ -134,6 +163,54 @@ permissions; it does not promise encryption at rest. Use an encrypting external
 Keys remain stored until a user explicitly deletes them. Account deactivation
 and plugin removal do not automatically remove SecureStore entries; include key
 deletion in account offboarding and plugin-uninstall procedures.
+
+## Configure one site API key
+
+Per-user mode remains the default. To fund reviews centrally, create a dedicated
+OpenAI Project service account (not a human user's key), then add the following
+to `$GERRIT_SITE/etc/gerrit.config`:
+
+```ini
+[plugin "ai-review-agent-chatgpt"]
+  credentialMode = site
+  siteAllowedProject = example/project
+  siteMaxRequestsPerHour = 100
+  siteMaxRequestsPerUserPerHour = 10
+  siteMaxTokensPerHour = 42000000
+  siteMaxTokensPerUserPerHour = 4200000
+```
+
+`siteAllowedProject` is an exact, repeatable allow-list. It is deliberately
+deny-all when empty, independently of Gerrit's `aiReview` permission.
+
+Store the OpenAI key and a separate, stable 256-bit HMAC key in
+`$GERRIT_SITE/etc/secure.config`:
+
+```ini
+[plugin "ai-review-agent-chatgpt"]
+  apiKey = sk-...
+  safetyIdentifierKey = BASE64URL_32_BYTE_SECRET
+```
+
+One way to generate the second value is:
+
+```bash
+openssl rand -base64 32 | tr '+/' '-_' | tr -d '='
+```
+
+Keep `safetyIdentifierKey` stable across OpenAI key rotations and shared by
+all Gerrit primaries. It is used only to produce pseudonymous OpenAI
+`safety_identifier` values and must be different from the OpenAI API key.
+After changing modes or policy, apply the server-config/plugin reload sequence
+above. Changing only `safetyIdentifierKey` requires a plugin reload. OpenAI
+API-key rotation is detected on the next request without a reload. In site mode
+existing personal keys remain stored for rollback but are ignored, and
+profile-page PUT/DELETE operations are disabled.
+
+If a retained personal key must be erased while site mode remains active, use
+the configured SecureStore implementation's administrator procedure to remove
+that account-scoped plugin entry. The plugin intentionally exposes no
+credential-mutation REST path in site mode.
 
 ## Data sent to OpenAI
 
@@ -169,12 +246,20 @@ least 115 seconds remain, preventing a late OpenAI call after the UI has already
 timed out.
 
 Per Gerrit JVM/plugin instance, at most eight complete review/model-discovery
-operations run concurrently and at most one runs per account. Upstream failures
-apply an account-local exponential retry cooldown from 1 to 30 seconds;
-cooldown state expires and is size-bounded. Successful model discovery is
-cached for five minutes without the API key, for at most 512 accounts. These
-limits are instance-local, so a multi-primary deployment multiplies effective
-site-wide capacity by its number of Gerrit nodes.
+operations run concurrently and at most one runs per account. Site mode further
+limits shared outbound calls to four, applies rolling per-user/site request and
+token quotas, reserves a conservative maximum token allowance before each
+review, and reconciles it with Responses API usage. Successful shared model
+discovery is cached once per site credential. Provider 429/5xx failures open a
+bounded shared circuit; 401/403 credential failures remain latched until key
+rotation or plugin reload. Site-funded calls are not retried internally, so one
+admitted request creates one provider attempt. Per-user calls retain up to two
+bounded retries for transient 429/502/503/504 responses.
+
+All quota, cache, concurrency, and circuit state is instance-local and resets on
+plugin reload. A multi-primary deployment must divide configured ceilings
+across nodes and use OpenAI Project rate/spend limits as the authoritative
+provider-side guardrail.
 
 GPT-5.6 requests explicitly use low reasoning effort so the 4,096-token budget
 is primarily available for a timely review. Incomplete Responses and refusals
@@ -191,6 +276,7 @@ All endpoints require authentication and are namespaced by the plugin:
 
 - `GET|PUT|DELETE /accounts/self/ai-review-agent-chatgpt~credentials`
 - `GET /accounts/self/ai-review-agent-chatgpt~models`
+- `GET /changes/{change-id}/ai-review-agent-chatgpt~models`
 - `POST /changes/{change-id}/ai-review-agent-chatgpt~review`
 
 See `Documentation/rest-api.md` in the built JAR for request and response

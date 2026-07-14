@@ -13,10 +13,19 @@ Response:
 
 ```
 200 OK
-{"configured":true}
+{
+  "configured": true,
+  "credential_mode": "per_user",
+  "credential_source": "per_user",
+  "user_credentials_allowed": true,
+  "authorized": true
+}
 ```
 
-The API key is never returned.
+`credential_mode` is `per_user` or `site`; `credential_source` is `per_user`,
+`site`, or `none`. The API key is never returned. In site mode, `authorized`
+reports the caller's explicit shared-credential entitlement and `configured`
+means an effective site credential is available to that caller.
 
 Set credential
 --------------
@@ -33,11 +42,20 @@ Response:
 
 ```
 200 OK
-{"configured":true}
+{
+  "configured": true,
+  "credential_mode": "per_user",
+  "credential_source": "per_user",
+  "user_credentials_allowed": true,
+  "authorized": true
+}
 ```
 
 An empty, oversized, whitespace-containing, non-ASCII, or control-character key
 returns `400 Bad Request`.
+
+In site mode this endpoint returns `409 Conflict`; the administrator-managed key
+cannot be changed through user REST APIs.
 
 Delete credential
 -----------------
@@ -45,6 +63,9 @@ Delete credential
 `DELETE /a/accounts/self/ai-review-agent-chatgpt~credentials`
 
 Returns `204 No Content`.
+
+In site mode this endpoint returns `409 Conflict` without deleting the retained
+personal key or touching the site credential.
 
 List models
 -----------
@@ -70,6 +91,23 @@ list and an `error` object containing a safe status code and message. A
 concurrent request for the same account or exhausted global capacity returns
 `429 Too Many Requests`. Failed upstream operations also apply a bounded,
 account-local retry cooldown.
+
+In site mode, the caller must have the
+`ai-review-agent-chatgpt-useSiteOpenAiCredential` global capability. Shared
+model discovery is cached once per credential and concurrent cache misses do
+not start duplicate provider calls. Because this account-scoped endpoint has no
+project context, it does not evaluate `siteAllowedProject`.
+
+List models for a change
+------------------------
+
+`GET /a/changes/{change-id}/ai-review-agent-chatgpt~models`
+
+The response schema is the same as the account-scoped model endpoint. This
+change-scoped form first enforces authentication, impersonation rejection,
+`aiReview`, the site-credential capability, the exact site project allow-list,
+and the private-change rule. Gerrit's native Review Agent uses this endpoint
+before exposing models or actions and again before starting a chat request.
 
 Request review
 --------------
@@ -115,14 +153,15 @@ An upstream OpenAI error is represented without exposing credentials:
 Other failures:
 
 * `400 Bad Request` for an invalid model, blank question, or oversized question
-* `403 Forbidden` when authentication or `aiReview` authorization fails
+* `403 Forbidden` when authentication, `aiReview`, site-credential capability,
+  or site project allow-list authorization fails
 * `409 Conflict` when no API key is configured, the revision is stale, context
   cannot be built, or the change is private
-* `429 Too Many Requests` when the per-account or global OpenAI concurrency bound
-  is already occupied
+* `429 Too Many Requests` when a concurrency bound, rolling site/user quota, or
+  shared provider circuit rejects admission
 * a structured `422` error when OpenAI declines the request
 * a structured `502` error when OpenAI returns an incomplete or malformed
   Response
 
-Concurrency and cooldown bounds are per Gerrit JVM/plugin instance, not
-cluster-wide in a multi-primary deployment.
+Concurrency, rolling quotas, caches, and circuit state are per Gerrit
+JVM/plugin instance, not cluster-wide in a multi-primary deployment.

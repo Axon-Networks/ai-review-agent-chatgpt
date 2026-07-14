@@ -29,7 +29,7 @@ class OpenAiCallLimiter {
 
   @FunctionalInterface
   interface Operation<T> {
-    T run() throws OpenAiException;
+    T run() throws OpenAiException, OpenAiBusyException;
   }
 
   private record FailureState(int consecutiveFailures, Instant retryAt, Instant expiresAt) {
@@ -164,8 +164,7 @@ class OpenAiCallLimiter {
     Duration cooldown = cooldownFor(consecutiveFailures);
     failureStates.put(
         accountId,
-        new FailureState(
-            consecutiveFailures, now.plus(cooldown), now.plus(failureStateRetention)));
+        new FailureState(consecutiveFailures, now.plus(cooldown), now.plus(failureStateRetention)));
     trimFailureStatesToBound();
   }
 

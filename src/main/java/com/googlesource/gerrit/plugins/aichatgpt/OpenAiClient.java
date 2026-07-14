@@ -37,9 +37,13 @@ public class OpenAiClient implements OpenAiGateway {
   static final int MAX_MODELS = 500;
   static final int MAX_MODEL_ID_LENGTH = 256;
   static final int MAX_ASSISTANT_TEXT_LENGTH = 100_000;
+  private static final int DEFAULT_MAX_RETRIES = 2;
+  private static final int MAX_SAFETY_IDENTIFIER_LENGTH = 64;
+  private static final long MAX_RETRY_AFTER_SECONDS = 300;
 
   private static final int MAX_ERROR_LENGTH = 500;
-  private static final int MAX_OUTPUT_TOKENS = 4_096;
+  static final int MAX_OUTPUT_TOKENS = 4_096;
+  static final long MAX_REPORTED_TOKENS = 1_000_000_000L;
   private static final int MAX_RESPONSE_BYTES = 1_048_576;
   private static final Duration MAX_OPERATION_TIMEOUT = Duration.ofSeconds(60);
   private static final Pattern BEARER_CREDENTIAL =
@@ -88,17 +92,13 @@ public class OpenAiClient implements OpenAiGateway {
                 .build()),
         DEFAULT_BASE_URI,
         Duration.ofSeconds(60),
-        2,
+        DEFAULT_MAX_RETRIES,
         delay -> Thread.sleep(delay.toMillis()),
         System::nanoTime);
   }
 
   OpenAiClient(
-      Transport transport,
-      URI baseUri,
-      Duration requestTimeout,
-      int maxRetries,
-      Sleeper sleeper) {
+      Transport transport, URI baseUri, Duration requestTimeout, int maxRetries, Sleeper sleeper) {
     this(transport, baseUri, requestTimeout, maxRetries, sleeper, System::nanoTime);
   }
 
@@ -127,9 +127,19 @@ public class OpenAiClient implements OpenAiGateway {
   }
 
   @Override
-  public List<String> listModels(String apiKey, Duration operationBudget)
+  public List<String> listModels(String apiKey, Duration operationBudget) throws OpenAiException {
+    return listModels(apiKey, operationBudget, maxRetries);
+  }
+
+  @Override
+  public List<String> listModelsSingleAttempt(String apiKey, Duration operationBudget)
       throws OpenAiException {
-    Result result = execute(request("GET", "models", apiKey, ""), operationBudget);
+    return listModels(apiKey, operationBudget, 0);
+  }
+
+  private List<String> listModels(String apiKey, Duration operationBudget, int retryLimit)
+      throws OpenAiException {
+    Result result = execute(request("GET", "models", apiKey, ""), operationBudget, retryLimit);
     try {
       JsonArray data = requiredArray(parseObject(result.body()), "data");
       if (data.size() > MAX_MODELS) {
@@ -148,13 +158,37 @@ public class OpenAiClient implements OpenAiGateway {
       }
       return List.copyOf(models);
     } catch (JsonParseException e) {
-      throw new OpenAiException(502, "OpenAI models response was malformed", e);
+      throw responseValidationFailure(502, "OpenAI models response was malformed", e);
     }
   }
 
   @Override
-  public String review(
-      String apiKey, String model, String prompt, Duration operationBudget)
+  public String review(String apiKey, String model, String prompt, Duration operationBudget)
+      throws OpenAiException {
+    return reviewWithUsage(apiKey, model, prompt, null, operationBudget).text();
+  }
+
+  @Override
+  public ReviewResponse reviewWithUsage(
+      String apiKey, String model, String prompt, String safetyIdentifier, Duration operationBudget)
+      throws OpenAiException {
+    return reviewWithUsage(apiKey, model, prompt, safetyIdentifier, operationBudget, maxRetries);
+  }
+
+  @Override
+  public ReviewResponse reviewWithUsageSingleAttempt(
+      String apiKey, String model, String prompt, String safetyIdentifier, Duration operationBudget)
+      throws OpenAiException {
+    return reviewWithUsage(apiKey, model, prompt, safetyIdentifier, operationBudget, 0);
+  }
+
+  private ReviewResponse reviewWithUsage(
+      String apiKey,
+      String model,
+      String prompt,
+      String safetyIdentifier,
+      Duration operationBudget,
+      int retryLimit)
       throws OpenAiException {
     JsonObject payload = new JsonObject();
     payload.addProperty("model", model);
@@ -162,6 +196,13 @@ public class OpenAiClient implements OpenAiGateway {
     payload.addProperty("input", prompt);
     payload.addProperty("store", false);
     payload.addProperty("max_output_tokens", MAX_OUTPUT_TOKENS);
+    if (safetyIdentifier != null && !safetyIdentifier.isBlank()) {
+      if (safetyIdentifier.length() > MAX_SAFETY_IDENTIFIER_LENGTH) {
+        throw new IllegalArgumentException(
+            "safetyIdentifier exceeds " + MAX_SAFETY_IDENTIFIER_LENGTH + " characters");
+      }
+      payload.addProperty("safety_identifier", safetyIdentifier);
+    }
     if (model.startsWith("gpt-5.6")) {
       JsonObject reasoning = new JsonObject();
       reasoning.addProperty("effort", "low");
@@ -169,15 +210,16 @@ public class OpenAiClient implements OpenAiGateway {
     }
 
     Result result =
-        execute(request("POST", "responses", apiKey, payload.toString()), operationBudget);
+        execute(
+            request("POST", "responses", apiKey, payload.toString()), operationBudget, retryLimit);
     try {
       JsonObject response = parseObject(result.body());
       String responseStatus = requiredString(response, "status");
       if ("incomplete".equals(responseStatus)) {
-        throw new OpenAiException(502, "OpenAI response was incomplete");
+        throw responseValidationFailure(502, "OpenAI response was incomplete");
       }
       if (!"completed".equals(responseStatus)) {
-        throw new OpenAiException(502, "OpenAI response did not complete");
+        throw responseValidationFailure(502, "OpenAI response did not complete");
       }
 
       JsonArray output = requiredArray(response, "output");
@@ -208,8 +250,7 @@ public class OpenAiClient implements OpenAiGateway {
           String blockText = requiredString(block, "text");
           int separatorLength = text.isEmpty() || blockText.isEmpty() ? 0 : 1;
           if (blockText.length() > MAX_ASSISTANT_TEXT_LENGTH - text.length() - separatorLength) {
-            throw new OpenAiException(
-                502, "OpenAI response exceeded assistant text limit");
+            throw responseValidationFailure(502, "OpenAI response exceeded assistant text limit");
           }
           if (separatorLength == 1) {
             text.append('\n');
@@ -222,15 +263,56 @@ public class OpenAiClient implements OpenAiGateway {
       }
       String responseText = text.toString().trim();
       if (responseText.isEmpty()) {
-        throw new OpenAiException(502, "OpenAI response contained no assistant text");
+        throw responseValidationFailure(502, "OpenAI response contained no assistant text");
       }
-      return responseText;
+      return new ReviewResponse(responseText, parseUsage(response));
     } catch (JsonParseException e) {
-      throw new OpenAiException(502, "OpenAI response was malformed", e);
+      throw responseValidationFailure(502, "OpenAI response was malformed", e);
     }
   }
 
-  private Result execute(Request request, Duration callerBudget) throws OpenAiException {
+  private static Usage parseUsage(JsonObject response) {
+    JsonElement usageElement = response.get("usage");
+    if (usageElement == null || usageElement.isJsonNull()) {
+      return Usage.unknown();
+    }
+    try {
+      JsonObject usage = requiredObject(usageElement);
+      long inputTokens = boundedTokenCount(usage, "input_tokens");
+      long outputTokens = boundedTokenCount(usage, "output_tokens");
+      long totalTokens = boundedTokenCount(usage, "total_tokens");
+      long cachedTokens = optionalDetailTokenCount(usage, "input_tokens_details", "cached_tokens");
+      long reasoningTokens =
+          optionalDetailTokenCount(usage, "output_tokens_details", "reasoning_tokens");
+      return Usage.known(inputTokens, cachedTokens, outputTokens, reasoningTokens, totalTokens);
+    } catch (JsonParseException | ArithmeticException | NumberFormatException ignored) {
+      return Usage.unknown();
+    }
+  }
+
+  private static long optionalDetailTokenCount(
+      JsonObject usage, String detailsName, String countName) {
+    JsonElement details = usage.get(detailsName);
+    if (details == null || details.isJsonNull()) {
+      return 0;
+    }
+    return boundedTokenCount(requiredObject(details), countName);
+  }
+
+  private static long boundedTokenCount(JsonObject object, String name) {
+    JsonElement element = object.get(name);
+    if (element == null || !element.isJsonPrimitive() || !element.getAsJsonPrimitive().isNumber()) {
+      throw new JsonParseException("expected token count");
+    }
+    long value = element.getAsBigDecimal().longValueExact();
+    if (value < 0 || value > MAX_REPORTED_TOKENS) {
+      throw new JsonParseException("token count is out of range");
+    }
+    return value;
+  }
+
+  private Result execute(Request request, Duration callerBudget, int retryLimit)
+      throws OpenAiException {
     if (callerBudget == null || callerBudget.isZero() || callerBudget.isNegative()) {
       throw operationTimedOut();
     }
@@ -250,12 +332,13 @@ public class OpenAiClient implements OpenAiGateway {
         throw new OpenAiException(504, "OpenAI request timed out", e);
       } catch (IOException e) {
         if (causedByResponseLimit(e)) {
-          throw new OpenAiException(502, "OpenAI response exceeded size limit");
+          throw responseValidationFailure(502, "OpenAI response exceeded size limit");
         }
         throw new OpenAiException(502, "Unable to reach OpenAI", e);
       } catch (InterruptedException e) {
         Thread.currentThread().interrupt();
-        throw new OpenAiException(503, "OpenAI request was interrupted", e);
+        throw new OpenAiException(
+            503, "OpenAI request was interrupted", e, OpenAiException.FailureKind.LOCAL, null);
       }
 
       remaining = remaining(operationBudget, startedAt);
@@ -265,7 +348,7 @@ public class OpenAiClient implements OpenAiGateway {
       if (result.statusCode() >= 200 && result.statusCode() < 300) {
         return result;
       }
-      if (attempt < maxRetries && isRetryable(result.statusCode())) {
+      if (attempt < retryLimit && isRetryable(result.statusCode())) {
         Duration delay = retryDelay(result, attempt);
         if (delay.compareTo(remaining) >= 0) {
           throw operationTimedOut();
@@ -274,13 +357,15 @@ public class OpenAiClient implements OpenAiGateway {
           sleeper.sleep(delay);
         } catch (InterruptedException e) {
           Thread.currentThread().interrupt();
-          throw new OpenAiException(503, "OpenAI retry was interrupted", e);
+          throw new OpenAiException(
+              503, "OpenAI retry was interrupted", e, OpenAiException.FailureKind.LOCAL, null);
         }
         continue;
       }
 
       String safeError = sanitizeError(extractStructuredError(result.body()), request);
-      throw new OpenAiException(result.statusCode(), truncate(safeError));
+      throw new OpenAiException(
+          result.statusCode(), truncate(safeError), retryAfterAdvice(result).orElse(null));
     }
   }
 
@@ -304,8 +389,7 @@ public class OpenAiClient implements OpenAiGateway {
   }
 
   private static Request withTimeout(Request request, Duration timeout) {
-    return new Request(
-        request.method(), request.uri(), request.headers(), request.body(), timeout);
+    return new Request(request.method(), request.uri(), request.headers(), request.body(), timeout);
   }
 
   private static JsonObject parseObject(String body) {
@@ -366,6 +450,28 @@ public class OpenAiClient implements OpenAiGateway {
     return Duration.ofMillis(Math.min(250L << Math.min(attempt, 4), 5_000L));
   }
 
+  private static java.util.Optional<Duration> retryAfterAdvice(Result result) {
+    if (result.headers() == null) {
+      return java.util.Optional.empty();
+    }
+    for (Map.Entry<String, List<String>> header : result.headers().entrySet()) {
+      List<String> values = header.getValue();
+      if (header.getKey() != null
+          && "retry-after".equals(header.getKey().toLowerCase(Locale.ROOT))
+          && values != null
+          && !values.isEmpty()) {
+        try {
+          long seconds = Long.parseLong(values.getFirst());
+          return java.util.Optional.of(
+              Duration.ofSeconds(Math.min(Math.max(seconds, 0), MAX_RETRY_AFTER_SECONDS)));
+        } catch (NumberFormatException ignored) {
+          return java.util.Optional.empty();
+        }
+      }
+    }
+    return java.util.Optional.empty();
+  }
+
   private static String extractStructuredError(String body) {
     if (body == null) {
       return "OpenAI request failed";
@@ -397,9 +503,7 @@ public class OpenAiClient implements OpenAiGateway {
   }
 
   private static boolean isString(JsonElement element) {
-    return element != null
-        && element.isJsonPrimitive()
-        && element.getAsJsonPrimitive().isString();
+    return element != null && element.isJsonPrimitive() && element.getAsJsonPrimitive().isString();
   }
 
   private static String sanitizeError(String message, Request request) {
@@ -439,7 +543,18 @@ public class OpenAiClient implements OpenAiGateway {
   }
 
   private static OpenAiException operationTimedOut() {
-    return new OpenAiException(504, "OpenAI operation timed out");
+    return new OpenAiException(
+        504, "OpenAI operation timed out", OpenAiException.FailureKind.LOCAL, null);
+  }
+
+  private static OpenAiException responseValidationFailure(int statusCode, String message) {
+    return new OpenAiException(statusCode, message, OpenAiException.FailureKind.REQUEST, null);
+  }
+
+  private static OpenAiException responseValidationFailure(
+      int statusCode, String message, Throwable cause) {
+    return new OpenAiException(
+        statusCode, message, cause, OpenAiException.FailureKind.REQUEST, null);
   }
 
   private static boolean causedByResponseLimit(Throwable error) {
@@ -464,8 +579,7 @@ public class OpenAiClient implements OpenAiGateway {
     return new LimitedUtf8Subscriber(maxBytes);
   }
 
-  private static final class LimitedUtf8Subscriber
-      implements HttpResponse.BodySubscriber<String> {
+  private static final class LimitedUtf8Subscriber implements HttpResponse.BodySubscriber<String> {
     private final int maxBytes;
     private final ByteArrayOutputStream bytes;
     private final CompletableFuture<String> result = new CompletableFuture<>();
@@ -567,8 +681,7 @@ public class OpenAiClient implements OpenAiGateway {
         builder.GET();
       }
       HttpResponse<String> response =
-          client.send(
-              builder.build(), ignored -> limitedUtf8Subscriber(MAX_RESPONSE_BYTES));
+          client.send(builder.build(), ignored -> limitedUtf8Subscriber(MAX_RESPONSE_BYTES));
       return new Result(response.statusCode(), response.body(), response.headers().map());
     }
   }

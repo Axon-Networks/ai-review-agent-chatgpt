@@ -17,11 +17,11 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.concurrent.CompletionException;
 import java.util.Deque;
-import java.util.concurrent.Flow;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.Flow;
 import org.junit.jupiter.api.Test;
 
 class OpenAiClientTest {
@@ -42,7 +42,8 @@ class OpenAiClientTest {
     OpenAiClient client = client(transport, 0);
 
     assertEquals(List.of("gpt-4.1", "gpt-5.6"), client.listModels("sk-secret"));
-    assertEquals(URI.create("https://api.openai.com/v1/models"), transport.requests.getFirst().uri());
+    assertEquals(
+        URI.create("https://api.openai.com/v1/models"), transport.requests.getFirst().uri());
     assertEquals("Bearer sk-secret", transport.requests.getFirst().headers().get("Authorization"));
   }
 
@@ -77,6 +78,74 @@ class OpenAiClientTest {
     assertEquals(4096, body.get("max_output_tokens").getAsInt());
     assertEquals("low", body.getAsJsonObject("reasoning").get("effort").getAsString());
     assertFalse(body.has("temperature"));
+  }
+
+  @Test
+  void sendsSafetyIdentifierAndReturnsBoundedUsageAccounting() throws Exception {
+    FakeTransport transport =
+        new FakeTransport(
+            response(
+                200,
+                """
+                {
+                  "status":"completed",
+                  "output":[{"type":"message","role":"assistant","content":[
+                    {"type":"output_text","text":"Finding"}
+                  ]}],
+                  "usage":{
+                    "input_tokens":120,
+                    "input_tokens_details":{"cached_tokens":20},
+                    "output_tokens":30,
+                    "output_tokens_details":{"reasoning_tokens":10},
+                    "total_tokens":150
+                  }
+                }
+                """));
+    OpenAiClient client = client(transport, 0);
+
+    OpenAiGateway.ReviewResponse result =
+        client.reviewWithUsage(
+            "sk-secret",
+            "gpt-5.6",
+            "Review this patch",
+            "stable_pseudonym",
+            Duration.ofSeconds(30));
+
+    assertEquals("Finding", result.text());
+    assertTrue(result.usage().known());
+    assertEquals(120, result.usage().inputTokens());
+    assertEquals(20, result.usage().cachedInputTokens());
+    assertEquals(30, result.usage().outputTokens());
+    assertEquals(10, result.usage().reasoningTokens());
+    assertEquals(150, result.usage().totalTokens());
+    JsonObject body =
+        JsonParser.parseString(transport.requests.getFirst().body()).getAsJsonObject();
+    assertEquals("stable_pseudonym", body.get("safety_identifier").getAsString());
+    assertFalse(body.has("user"));
+  }
+
+  @Test
+  void missingOrMalformedUsageDoesNotDiscardAValidReview() throws Exception {
+    for (String usage :
+        List.of(
+            "",
+            ",\"usage\":null",
+            ",\"usage\":{\"input_tokens\":-1,\"output_tokens\":1,\"total_tokens\":0}",
+            ",\"usage\":{\"input_tokens\":1.5,\"output_tokens\":1,\"total_tokens\":2}",
+            ",\"usage\":{\"input_tokens\":1e999999999999999999999999,\"output_tokens\":1,\"total_tokens\":2}")) {
+      String body =
+          "{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}]"
+              + usage
+              + "}";
+      OpenAiClient client = client(new FakeTransport(response(200, body)), 0);
+
+      OpenAiGateway.ReviewResponse result =
+          client.reviewWithUsage(
+              "sk-secret", "gpt-5.6", "prompt", "identifier", Duration.ofSeconds(30));
+
+      assertEquals("ok", result.text());
+      assertFalse(result.usage().known());
+    }
   }
 
   @Test
@@ -143,9 +212,7 @@ class OpenAiClientTest {
 
       OpenAiException error =
           assertThrows(
-              OpenAiException.class,
-              () -> client.review("sk-secret", "gpt-5.6", "prompt"),
-              body);
+              OpenAiException.class, () -> client.review("sk-secret", "gpt-5.6", "prompt"), body);
 
       assertEquals(502, error.statusCode(), body);
       assertEquals("OpenAI response was malformed", error.getMessage(), body);
@@ -236,6 +303,40 @@ class OpenAiClientTest {
   }
 
   @Test
+  void exposesOnlyBoundedRetryAdviceForTheSharedCircuit() {
+    FakeTransport transport =
+        new FakeTransport(
+            new OpenAiClient.Result(
+                429,
+                "{\"error\":{\"code\":\"rate_limit\",\"message\":\"Slow down\"}}",
+                Map.of("Retry-After", List.of("999"))));
+    OpenAiClient client = client(transport, 0);
+
+    OpenAiException error =
+        assertThrows(OpenAiException.class, () -> client.review("sk-secret", "gpt-5.6", "prompt"));
+
+    assertEquals(OpenAiException.FailureKind.RATE_LIMIT, error.failureKind());
+    assertEquals(Duration.ofSeconds(300), error.retryAfter().orElseThrow());
+  }
+
+  @Test
+  void siteFundedSingleAttemptCallDoesNotUseConfiguredRetries() {
+    FakeTransport transport =
+        new FakeTransport(
+            response(429, "{\"error\":{\"code\":\"rate_limit\",\"message\":\"Slow down\"}}"),
+            assistantResponse("must not be reached"));
+    OpenAiClient client = client(transport, 2);
+
+    assertThrows(
+        OpenAiException.class,
+        () ->
+            client.reviewWithUsageSingleAttempt(
+                "sk-site", "gpt-5.6", "prompt", "identifier", Duration.ofSeconds(30)));
+
+    assertEquals(1, transport.requests.size());
+  }
+
+  @Test
   void surfacesSanitizedStructuredErrorsWithoutLeakingTheKey() {
     FakeTransport transport =
         new FakeTransport(
@@ -268,8 +369,7 @@ class OpenAiClientTest {
     OpenAiClient client = client(new FakeTransport(response(401, root.toString())), 0);
 
     OpenAiException error =
-        assertThrows(
-            OpenAiException.class, () -> client.review(apiKey, "gpt-5.6", "prompt"));
+        assertThrows(OpenAiException.class, () -> client.review(apiKey, "gpt-5.6", "prompt"));
 
     assertFalse(error.getMessage().contains(apiKey));
     assertFalse(error.getMessage().contains(apiKey.substring(0, 16)));
@@ -290,8 +390,7 @@ class OpenAiClientTest {
 
     OpenAiException error =
         assertThrows(
-            OpenAiException.class,
-            () -> client.review("different-key", "gpt-5.6", prompt));
+            OpenAiException.class, () -> client.review("different-key", "gpt-5.6", prompt));
 
     assertFalse(error.getMessage().contains("unrelated-secret-token"));
     assertFalse(error.getMessage().contains("sk-proj-othersecret"));
@@ -332,8 +431,7 @@ class OpenAiClientTest {
     HttpResponse.BodySubscriber<String> rejected = OpenAiClient.limitedUtf8Subscriber(4);
     TrackingSubscription rejectedSubscription = new TrackingSubscription();
     rejected.onSubscribe(rejectedSubscription);
-    rejected.onNext(
-        List.of(ByteBuffer.wrap("ééx".getBytes(StandardCharsets.UTF_8))));
+    rejected.onNext(List.of(ByteBuffer.wrap("ééx".getBytes(StandardCharsets.UTF_8))));
 
     CompletionException error =
         assertThrows(
@@ -365,8 +463,7 @@ class OpenAiClientTest {
             retryTime,
             new TimedResult(
                 Duration.ofSeconds(4),
-                new OpenAiClient.Result(
-                    429, "{}", Map.of("Retry-After", List.of("2")))),
+                new OpenAiClient.Result(429, "{}", Map.of("Retry-After", List.of("2")))),
             new TimedResult(Duration.ZERO, assistantResponse("retried")));
     OpenAiClient retryClient =
         new OpenAiClient(
@@ -391,8 +488,7 @@ class OpenAiClientTest {
             time,
             new TimedResult(
                 Duration.ZERO,
-                new OpenAiClient.Result(
-                    429, "{}", Map.of("Retry-After", List.of("5")))));
+                new OpenAiClient.Result(429, "{}", Map.of("Retry-After", List.of("5")))));
     List<Duration> sleeps = new ArrayList<>();
     OpenAiClient client =
         new OpenAiClient(
@@ -407,12 +503,11 @@ class OpenAiClientTest {
             time);
 
     OpenAiException error =
-        assertThrows(
-            OpenAiException.class,
-            () -> client.review("sk-secret", "gpt-5.6", "prompt"));
+        assertThrows(OpenAiException.class, () -> client.review("sk-secret", "gpt-5.6", "prompt"));
 
     assertEquals(504, error.statusCode());
     assertEquals("OpenAI operation timed out", error.getMessage());
+    assertEquals(OpenAiException.FailureKind.LOCAL, error.failureKind());
     assertTrue(sleeps.isEmpty());
     assertEquals(1, transport.requests.size());
   }
@@ -422,13 +517,7 @@ class OpenAiClientTest {
     FakeTransport transport = new FakeTransport(assistantResponse("ok"));
     OpenAiClient client = client(transport, 0);
 
-    assertEquals(
-        "ok",
-        client.review(
-            "sk-secret",
-            "gpt-5.6",
-            "prompt",
-            Duration.ofSeconds(7)));
+    assertEquals("ok", client.review("sk-secret", "gpt-5.6", "prompt", Duration.ofSeconds(7)));
 
     Duration applied = transport.requests.getFirst().timeout();
     assertTrue(applied.compareTo(Duration.ofSeconds(7)) <= 0);
@@ -442,9 +531,7 @@ class OpenAiClientTest {
     OpenAiClient client = client(transport, 0);
 
     OpenAiException error =
-        assertThrows(
-            OpenAiException.class,
-            () -> client.review("sk-secret", "gpt-5.6", "prompt"));
+        assertThrows(OpenAiException.class, () -> client.review("sk-secret", "gpt-5.6", "prompt"));
 
     assertEquals(502, error.statusCode());
     assertEquals("OpenAI response contained no assistant text", error.getMessage());
@@ -457,17 +544,18 @@ class OpenAiClientTest {
             new FakeTransport(
                 response(
                     200,
-                    "{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"partial finding\"}]}]}")),
+                    "{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"partial"
+                        + " finding\"}]}]}")),
             0);
 
     OpenAiException error =
-        assertThrows(
-            OpenAiException.class,
-            () -> client.review("sk-secret", "gpt-5.6", "prompt"));
+        assertThrows(OpenAiException.class, () -> client.review("sk-secret", "gpt-5.6", "prompt"));
 
     assertEquals(502, error.statusCode());
     assertEquals("OpenAI response was incomplete", error.getMessage());
     assertFalse(error.getMessage().contains("partial finding"));
+    assertEquals(OpenAiException.FailureKind.REQUEST, error.failureKind());
+    assertFalse(error.tripsSharedCircuit());
   }
 
   @Test
@@ -477,13 +565,12 @@ class OpenAiClientTest {
             new FakeTransport(
                 response(
                     200,
-                    "{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"refusal\",\"refusal\":\"provider detail must stay private\"}]}]}")),
+                    "{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"refusal\",\"refusal\":\"provider"
+                        + " detail must stay private\"}]}]}")),
             0);
 
     OpenAiException error =
-        assertThrows(
-            OpenAiException.class,
-            () -> client.review("sk-secret", "gpt-5.6", "prompt"));
+        assertThrows(OpenAiException.class, () -> client.review("sk-secret", "gpt-5.6", "prompt"));
 
     assertEquals(422, error.statusCode());
     assertEquals("OpenAI declined this review request", error.getMessage());
